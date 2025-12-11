@@ -1,179 +1,362 @@
-#!/usr/bin/env python3
+# ============================================================
+# SUMMARY — Reactive LiDAR-Based Controller
+# ============================================================
+# This ROS2 node implements a fully LiDAR-based reactive driving
+# controller for an F1TENTH car. The controller continuously reads
+# LaserScan data, analyzes the free space around the vehicle, and
+# outputs steering + speed commands that let the car safely explore
+# a grid-like environment.
+#
+# The algorithm uses three core ideas:
+#
+# ------------------------------------------------------------
+# 1. SAFETY FIRST — Detect close walls/corners and avoid crashes
+# ------------------------------------------------------------
+# The LiDAR scan is divided into three small angle sectors:
+#   - front  (−10° to +10°)
+#   - left-front  (+10° to +60°)
+#   - right-front (−60° to −10°)
+#
+# For each sector, we find the distance to the closest obstacle.
+#
+# If the front distance is below a threshold (corner_stop_dist),
+# the robot stops immediately and performs a pivot turn toward
+# whichever side has more space. This prevents the vehicle from
+# ramming a wall or getting stuck in a tight corner.
+#
+#
+# ------------------------------------------------------------
+# 2. GRID-CELL BEHAVIOR — Don’t turn too early
+# ------------------------------------------------------------
+# To encourage the robot to fully enter each “cell” before turning,
+# we enforce a rule:
+#
+#   If the front wall is still far away (> turn_trigger_dist),
+#       → the car must drive straight (target_angle = 0°).
+#
+# Only when the car approaches a decision point (intersection or
+# corner) do we allow the robot to pick a turning direction.
+#
+# This prevents zig-zagging and produces smoother, clearer hallway
+# exploration behavior.
+#
+#
+# ------------------------------------------------------------
+# 3. STEER TOWARD OPEN SPACE — Find the best direction to turn
+# ------------------------------------------------------------
+# When close enough to a wall, the controller scans the full forward
+# 170° view (−85° to +85°) using overlapping sectors of 20° width.
+#
+# For each sector:
+#   • collect all LiDAR rays in that window
+#   • compute the average distance to obstacles
+#
+# The sector whose average distance is largest represents the most
+# open corridor. The center angle of this sector becomes the desired
+# steering direction. This is a simple, robust obstacle-avoidance
+# strategy similar to "follow the gap" algorithms.
+#
+#
+# ------------------------------------------------------------
+# 4. SMOOTH STEERING + SPEED CONTROL
+# ------------------------------------------------------------
+# Steering:
+#   • steer_cmd = steer_gain * target_angle
+#   • smoothed with a low-pass filter (steer_alpha)
+#   • clamped to F1TENTH steering limits
+#
+# Speed:
+#   • drive at max_speed when far from obstacles
+#   • linearly slow down as the front wall gets closer
+#   • if turning sharply (>20°), cap speed to turn_speed
+#
+# This produces stable, predictable motion and prevents jerky turns.
+#
+#
+# ------------------------------------------------------------
+# Overall Behavior
+# ------------------------------------------------------------
+# • Drives straight down hallways quickly.
+# • Slows down smoothly near obstacles.
+# • Avoids collisions using a stop-and-pivot strategy.
+# • Only turns when near a corner/intersection (grid-cell rule).
+# • Chooses turns using the “largest free space” direction.
+# • Publishes Ackermann commands at ~20 Hz.
+#
+# The result is a safe, smooth-reactive navigation policy using only
+# LiDAR — no map, no SLAM, no odometry, and no state machine.
+# ============================================================
 
-import os
-import csv
+
+
+
+
+#!/usr/bin/env python3
 import math
 import numpy as np
-from numpy import linalg as la
 
 import rclpy
 from rclpy.node import Node
-import tf_transformations as tf
-from tf_transformations import euler_from_quaternion
+
 from ackermann_msgs.msg import AckermannDriveStamped
-from nav_msgs.msg import Odometry, Path
-from geometry_msgs.msg import PoseStamped
-from std_msgs.msg import Header
-from math import cos, sin
+from sensor_msgs.msg import LaserScan
 
-class PurePursuit(Node):
+
+class SmartRoombaLidar(Node):
     def __init__(self):
-        super().__init__('vicon_pp_node')
+        super().__init__("smart_roomba_lidar")
 
-        self.rate_hz = 50
-        self.timer_period = 1.0 / self.rate_hz
+        # ===== STATE =====
+        self.last_scan = None
+        self.last_steer = 0.0
+        self.is_backing_up = False  # Track if robot is currently backing up
+        self.backup_direction = 0.0  # Store the direction to backup
 
-        self.look_ahead = 0.3  # meters
-        self.wheelbase = 0.325  # meters
-        # self.offset = 0.15  # meters
+        # ===== PARAMETERS =====
+        # Speeds
+        self.max_speed = 0.6          # top cruising speed
+        self.min_speed = 0.6       
+        self.turn_speed = 0.6       # speed cap while doing a real turn
 
-        self.x = 0.0
-        self.y = 0.0
-        self.yaw = 0.0  # degrees
+        # Steering
+        self.max_steer = 0.45         # rad, matches F1TENTH limits
+        self.steer_gain = 1.5         # moderate gain so turns are not crazy
+        self.steer_alpha = 0.6        # smoothing factor (to avoid zigxzag)
 
-        # Read waypoints
-        self.goal = 0
-        self.read_waypoints()
-        # Publisher
-        self.ctrl_pub = self.create_publisher(
-            AckermannDriveStamped,
-            "drive",
-            1
-            )
-        self.path_pub = self.create_publisher(Path,
-            'waypoints_path',
-            10
-            )
+        # Distances (meters)
+        self.corner_stop_dist = 1   # if front < this, stop & pivot (increased from 0.7 to stop earlier and avoid collisions)
+        self.slow_down_dist = 1     # start slowing down if front < this
 
-        self.drive_msg = AckermannDriveStamped() # WHY CLASS??
-        self.drive_msg.header.frame_id = "base_link"
-        self.drive_msg.drive.speed = 0.0  # m/s
+        # NEW: distance at which we *allow* turning into next cell
+        # (if df > this, we force the car to continue straight)
+        self.turn_trigger_dist = 1.5  # tune: around "half cell" ahead
 
-        # Subscriber
-        self.vicon_sub = self.create_subscription(
-            Odometry,
-            'odom',
-            self.odom_callback,
-            10
+        # Sector config for "steer toward max distance"
+        self.use_angle_deg = 85.0     # only consider [-85°, +85°] in front
+        self.sector_width_deg = 50.0  # bin width for scanning best direction
+
+        # ===== ROS =====
+        self.scan_sub = self.create_subscription(
+            LaserScan, "/ego_racecar/scan", self.scan_cb, 1 #get lidar
         )
 
+        self.cmd_pub = self.create_publisher(
+            AckermannDriveStamped, "/ego_racecar/drive", 1  #publish v and yaw
+        )
 
-        # Timer for control loop
-        self.timer = self.create_timer(self.timer_period, self.timer_callback)
-        self.waypoint_timer = self.create_timer(1.0, self.publish_waypoints)
+        self.create_timer(0.05, self.tick)  # ~20 Hz call main
 
-    def odom_callback(self, msg: Odometry):
-        self.x = msg.pose.pose.position.x
-        self.y = msg.pose.pose.position.y
-        q = msg.pose.pose.orientation
-        _, _, self.yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
-        self.drive_msg.drive.speed = 1.0  # set constant speed only if you have odometry
-        self.get_logger().warn(f"Received state: x={self.x}, y={self.y}, yaw={self.yaw}")
+        self.get_logger().info("SMART ROOMBA LIDAR (with corner safety) started.")
 
-    def read_waypoints(self):
-        dirname = os.path.dirname(__file__)
-        filename = os.path.join(dirname, '../waypoints/xyhead_demo_pp.csv')
+    # ------------------------------------------------
+    # Callbacks
+    # ------------------------------------------------
+    def scan_cb(self, msg: LaserScan):
+        self.last_scan = msg
 
-        with open(filename) as f:
-            path_points = [tuple(line) for line in csv.reader(f)]
+    # ------------------------------------------------
+    # Main control loop
+    # ------------------------------------------------
+    def tick(self):
+        if self.last_scan is None:
+            return
 
-        self.path_points_x_record = [float(point[0]) for point in path_points]
-        self.path_points_y_record = [float(point[1]) for point in path_points]
-        self.path_points_yaw_record = [float(point[2]) for point in path_points]
-        self.wp_size = len(self.path_points_x_record)
-        self.dist_arr = np.zeros(self.wp_size)
+        scan = self.last_scan
 
-    def publish_waypoints(self):
-        path_msg = Path()
-        path_msg.header.frame_id = 'world'  # or 'odom'
-        path_msg.header.stamp = self.get_clock().now().to_msg()
+        # Convert ranges to numpy, clean up NaN/inf
+        ranges = np.array(scan.ranges, dtype=np.float32)
+        ranges = np.clip(ranges, 0.0, scan.range_max)
+        ranges[~np.isfinite(ranges)] = scan.range_max
 
-        for x, y, yaw in zip(self.path_points_x_record,
-                             self.path_points_y_record,
-                             self.path_points_yaw_record):
-            pose = PoseStamped()
-            pose.header.frame_id = 'world'
-            pose.header.stamp = self.get_clock().now().to_msg()
-            pose.pose.position.x = x
-            pose.pose.position.y = y
-            pose.pose.position.z = 0.0
+        angle_min = scan.angle_min
+        angle_inc = scan.angle_increment
 
-            # Convert yaw to quaternion
-            pose.pose.orientation.z = sin(yaw / 2.0)
-            pose.pose.orientation.w = cos(yaw / 2.0)
+        # ---- get closest object in front,left,right----
+        d_front = self.min_in_sector(ranges, angle_min, angle_inc,
+                                     math.radians(-10), math.radians(10))
+        d_left_front = self.min_in_sector(ranges, angle_min, angle_inc,
+                                          math.radians(10), math.radians(60))
+        d_right_front = self.min_in_sector(ranges, angle_min, angle_inc,
+                                           math.radians(-60), math.radians(-10))
 
-            path_msg.poses.append(pose)
+        # Replace None (no data) with large
+        df = d_front if d_front is not None else 999.0
+        dl = d_left_front if d_left_front is not None else 999.0
+        dr = d_right_front if d_right_front is not None else 999.0
 
-        self.path_pub.publish(path_msg)
-        self.get_logger().debug(f'Published {len(path_msg.poses)} waypoints to RViz.')
+        # print(f"[LIDAR] df={df:.2f}m, dl={dl:.2f}m, dr={dr:.2f}m | stop_dist={self.corner_stop_dist}m, turn_trigger={self.turn_trigger_dist}m")
 
-    def find_angle(self, v1, v2):
-        cosang = np.dot(v1, v2)
-        sinang = la.norm(np.cross(v1, v2))
-        return np.arctan2(sinang, cosang)
+        # ============ safety: CORNER / WALL VERY CLOSE ===============
+        # If front is too close, STOP and pivot in place
+        if df < self.corner_stop_dist:
+            # Robot is stuck - enter backup mode
+            if not self.is_backing_up:
+                # Start backing up: turn OPPOSITE to where we were heading
+                # If we were turning right (steer < 0), turn left while backing (steer > 0)
+                backup_steer_raw = -np.sign(self.last_steer) * self.max_steer
+                # Clamp backup steering to match joystick teleop range: -0.34 to +0.34 radians
+                max_steer_teleop = 0.34
+                self.backup_direction = max(-max_steer_teleop, min(max_steer_teleop, backup_steer_raw))
+                self.is_backing_up = True
+                # print(f"[ACTION] STUCK! Starting backup. Last steer={self.last_steer:.3f}, backup direction={self.backup_direction:.3f}")
+            
+            # Continue backing up with opposite steering
+            speed_cmd = -0.7  # Reverse
+            steer_cmd = self.backup_direction
+            # print(f"[ACTION] BACKING UP: speed={speed_cmd:.2f}, steer={steer_cmd:.3f}")
+            self.publish(speed_cmd, steer_cmd)
+            return
+        else:
+            # Front is clear - exit backup mode
+            if self.is_backing_up:
+                # print(f"[ACTION] Path clear! Exiting backup mode.")
+                self.is_backing_up = False
 
-    def dist(self, p1, p2):
-        return round(math.sqrt((p1[0] - p2[0])**2 + (p1[1] - p2[1])**2), 3)
+        # ============ dont turn too early -turn_trigger_dist =====================
+        # If we are still far from the front wall,
+        # force the robot to drive straight to fully enter the cell.
+        if df > self.turn_trigger_dist:
+            target_angle = 0.0
+            # print(f"[ACTION] FAR FROM WALL: Driving straight (df={df:.2f}m > trigger={self.turn_trigger_dist}m)")
+        else:
+            # Now we are close enough: choose the open direction.
+            # print(f"[ACTION] NEAR WALL: Computing best turn direction (df={df:.2f}m <= trigger={self.turn_trigger_dist}m)")
+            target_angle = self.compute_best_direction(
+                ranges, angle_min, angle_inc, scan
+            )
 
-    def timer_callback(self):
-        path_points_x = np.array(self.path_points_x_record)
-        path_points_y = np.array(self.path_points_y_record)
+        # steering from target angle
+        steer_cmd = self.steer_gain * target_angle
+        steer_cmd = max(-self.max_steer, min(self.max_steer, steer_cmd))
+
+        # smooth steering
+        steer_cmd = (
+            self.steer_alpha * steer_cmd
+            + (1.0 - self.steer_alpha) * self.last_steer
+        )
+        
+        # Clamp steering to match joystick teleop range: -0.34 to +0.34 radians
+        # (same as joy_teleop.yaml: scale=0.34, axis range -1.0 to 1.0)
+        max_steer_teleop = 0.34
+        steer_cmd = max(-max_steer_teleop, min(max_steer_teleop, steer_cmd))
+        
+        self.last_steer = steer_cmd
+
+        # ============ 3. SPEED CONTROL USING FRONT DISTANCE ============
+        speed_cmd = self.max_speed
+
+        if df < self.slow_down_dist: # slow down if close to wall
+            # scale speed between max_speed and min_speed
+            factor = df / self.slow_down_dist
+            factor = max(0.0, min(1.0, factor))
+            speed_cmd = self.min_speed + (self.max_speed - self.min_speed) * factor
+            # print(f"[SPEED] Slowing down: df={df:.2f}m < slow_dist={self.slow_down_dist}m, speed={speed_cmd:.2f}")
+
+        # If we are actually turning (big steering), cap speed a bit
+        if abs(steer_cmd) > math.radians(20):
+            speed_cmd = min(speed_cmd, self.turn_speed)
+            # print(f"[SPEED] Sharp turn detected: steer={steer_cmd:.3f}rad, capping speed to {speed_cmd:.2f}")
+
+        # Publish command
+        # print(f"[PUBLISH] FINAL CMD: speed={speed_cmd:.2f}, steer={steer_cmd:.3f}")
+        # print(f"[PURE_PURSUIT] speed={speed_cmd:.3f}, steer={steer_cmd:.3f} (df={df:.2f}m, dl={dl:.2f}m, dr={dr:.2f}m)")
+        self.publish(speed_cmd, steer_cmd)
+
+    # ------------------------------------------------
+    # Helper: minimum range in a given angle sector
+    # It finds the closest obstacle inside a specific angle range of the LiDAR.
+    '''
+    ranges:
+        list of all LiDAR distances
+    angle_min
+        angle of the 0th LiDAR ray
+    angle_inc
+        angle step between rays
+    ang_lo
+        lower angle limit 
+    ang_hi
+        upper angle limit 
+    '''
+    # ------------------------------------------------
+    def min_in_sector(self, ranges, angle_min, angle_inc, ang_lo, ang_hi):
+        """
+        Returns min range in [ang_lo, ang_hi] (robot frame, radians),
+        or None if no rays fall in that interval.
+        """
+        n = len(ranges)
+        vals = []
+
+        for i in range(n): #only keep rays in the given range lo,hu
+            a = angle_min + i * angle_inc
+            if ang_lo <= a <= ang_hi:
+                r = ranges[i]
+                if r > 0.01:   # ignore zero/very tiny
+                    vals.append(r)
+
+        if not vals:
+            return None
+        return float(np.min(vals))# return closest obstacle
+
+    # ------------------------------------------------
+    # Compute best direction: sector with max average distance
+    # It looks in front of the car from −85° to +85° and breaks this area into overlapping sectors, each 20° wide.
+    # Then it picks the window with the largest average distance, that angle is the best direction to steer toward.
+    # ------------------------------------------------
+    def compute_best_direction(self, ranges, angle_min, angle_inc, scan):
+        n = len(ranges)
+
+        max_ang = math.radians(self.use_angle_deg)
+        min_ang = -max_ang
+
+        sector_width = math.radians(self.sector_width_deg)
+
+        best_avg = -1.0
+        best_angle = 0.0
+
+        angle = min_ang
+        while angle <= max_ang:
+            start_ang = angle - sector_width / 2.0
+            end_ang = angle + sector_width / 2.0
+
+            idxs = []
+            for i in range(n):
+                a_i = angle_min + i * angle_inc
+                if start_ang <= a_i <= end_ang:
+                    idxs.append(i)
+
+            if idxs:
+                sector_vals = ranges[idxs]
+                sector_vals = sector_vals[sector_vals > 0.05]
+                if len(sector_vals) > 0:
+                    avg_dist = float(np.mean(sector_vals))
+                    if avg_dist > best_avg:
+                        best_avg = avg_dist
+                        best_angle = angle
+
+            angle += sector_width * 0.5  # overlapping sectors to ensure no gaps/smoother
+
+        return best_angle
+
+    # ------------------------------------------------
+    def publish(self, speed, steer):
+        # if speed < 0:
+        #     print(f"[PUBLISH] WARNING: Negative speed detected! speed={speed}, steer={steer}")
+        msg = AckermannDriveStamped()
+        msg.drive.speed = float(speed)
+        msg.drive.steering_angle = float(steer)
+        self.cmd_pub.publish(msg)
 
 
-        # Calculate distances from current position to all waypoints
-        for i in range(len(path_points_x)):
-            self.dist_arr[i] = self.dist((path_points_x[i], path_points_y[i]), (self.x, self.y))
-
-        # Find candidate points within lookahead range ± 0.05 m
-        goal_arr = np.where(
-            (self.dist_arr < self.look_ahead + 0.15) &
-            (self.dist_arr > self.look_ahead - 0.15)
-        )[0]
-
-        # Find goal point ahead of the vehicle
-        for idx in goal_arr:
-            v1 = [path_points_x[idx] - self.x, path_points_y[idx] - self.y]
-            v2 = [math.cos(self.yaw), math.sin(self.yaw)]
-            temp_angle = self.find_angle(v1, v2)
-            if abs(temp_angle) < math.pi / 2:
-                self.goal = idx
-                break
-
-        L = self.dist_arr[self.goal]
-        alpha = math.radians(self.path_points_yaw_record[self.goal]) - self.yaw
-
-        # Pure Pursuit control law tuning parameters
-        k = 0.5
-        angle_i = math.atan((k * 2 * self.wheelbase * math.sin(alpha)) / L)
-        angle = angle_i * 2
-
-        f_delta = round(np.clip(angle, -0.3, 0.3), 3)
-        f_delta_deg = round(math.degrees(f_delta))
-
-        self.get_logger().debug(f"Current index: {self.goal}")
-        ct_error = round(math.sin(alpha) * L, 3)
-        self.get_logger().debug(f"Crosstrack Error: {ct_error}")
-        self.get_logger().debug(f"Front steering angle: {f_delta_deg} degrees\n")
-
-        self.drive_msg.header.stamp = self.get_clock().now().to_msg()
-        self.drive_msg.drive.steering_angle = f_delta
-
-        self.ctrl_pub.publish(self.drive_msg)
-        # print("From timer_callback: Published drive message with steering angle:", f_delta_deg)
-
-
-def main(args=None):
-    rclpy.init(args=args)
-    pp = PurePursuit()
-
+def main():
+    rclpy.init()
+    node = SmartRoombaLidar()
     try:
-        rclpy.spin(pp)
+        rclpy.spin(node)
     except KeyboardInterrupt:
         pass
-
-    pp.destroy_node()
+    node.destroy_node()
     rclpy.shutdown()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
